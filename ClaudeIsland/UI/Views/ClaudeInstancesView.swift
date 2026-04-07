@@ -489,9 +489,9 @@ struct InstanceRow: View {
     private static let claudeTagFg = Color(red: 0.376, green: 0.647, blue: 0.98) // #60A5FA
     private static let cyanColor = Color(red: 0.4, green: 0.91, blue: 0.98)
 
-    /// Whether we're showing the approval UI
+    /// Whether we're showing the approval UI (Codex sessions never show approval)
     private var isWaitingForApproval: Bool {
-        session.phase.isWaitingForApproval
+        session.cliType != .codex && session.phase.isWaitingForApproval
     }
 
     /// Whether the pending tool requires interactive input (not just approve/deny)
@@ -543,12 +543,14 @@ struct InstanceRow: View {
     }
 
     /// Title text: "projectName · displayTitle" or just projectName if same
+    /// Codex sessions get a "Codex" prefix for visual distinction
     private var titleText: String {
         let display = session.displayTitle
+        let prefix = session.cliType == .codex ? "Codex \u{00B7} " : ""
         if display == session.projectName {
-            return session.projectName
+            return "\(prefix)\(session.projectName)"
         }
-        return "\(session.projectName) \u{00B7} \(display)"
+        return "\(prefix)\(session.projectName) \u{00B7} \(display)"
     }
 
     @ObservedObject private var buddyReader = BuddyReader.shared

@@ -158,13 +158,17 @@ actor SessionStore {
 
         let newPhase = event.determinePhase()
 
-        if session.phase.canTransition(to: newPhase) {
+        // Codex sessions cannot enter approval state — Codex has no interactive approval flow
+        if session.cliType == .codex && newPhase.isWaitingForApproval {
+            DebugLogger.log("Hook", "Ignoring waitingForApproval for Codex session \(sessionId.prefix(8))")
+        } else if session.phase.canTransition(to: newPhase) {
             session.phase = newPhase
         } else {
             Self.logger.debug("Invalid transition: \(String(describing: session.phase), privacy: .public) -> \(String(describing: newPhase), privacy: .public), ignoring")
         }
 
-        if event.event == "PermissionRequest", let toolUseId = event.toolUseId {
+        if event.event == "PermissionRequest", let toolUseId = event.toolUseId,
+           session.cliType != .codex {
             Self.logger.debug("Setting tool \(toolUseId.prefix(12), privacy: .public) status to waitingForApproval")
             updateToolStatus(in: &session, toolId: toolUseId, status: .waitingForApproval)
         }
@@ -199,13 +203,15 @@ actor SessionStore {
     }
 
     private func createSession(from event: HookEvent) -> SessionState {
-        SessionState(
+        let cliType: CLIType = event.cliType == "codex" ? .codex : .claudeCode
+        return SessionState(
             sessionId: event.sessionId,
             cwd: event.cwd,
             projectName: URL(fileURLWithPath: event.cwd).lastPathComponent,
             pid: event.pid,
             tty: event.tty?.replacingOccurrences(of: "/dev/", with: ""),
             isInTmux: false,  // Will be updated
+            cliType: cliType,
             phase: .idle
         )
     }

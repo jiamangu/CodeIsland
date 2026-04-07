@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """
-Code Island Hook
+Code Island Hook — CLI-agnostic state reporter
+Supports both Claude Code and Codex CLI.
 - Sends session state to CodeIsland.app via Unix socket
-- For PermissionRequest: waits for user decision from the app
+- For Claude Code PermissionRequest: waits for user decision from the app
 """
 import json
 import os
@@ -14,13 +15,11 @@ TIMEOUT_SECONDS = 300  # 5 minutes for permission decisions
 
 
 def get_tty():
-    """Get the TTY of the Claude process (parent)"""
+    """Get the TTY of the parent CLI process"""
     import subprocess
 
-    # Get parent PID (Claude process)
     ppid = os.getppid()
 
-    # Try to get TTY from ps command for the parent process
     try:
         result = subprocess.run(
             ["ps", "-p", str(ppid), "-o", "tty="],
@@ -30,14 +29,12 @@ def get_tty():
         )
         tty = result.stdout.strip()
         if tty and tty != "??" and tty != "-":
-            # ps returns just "ttys001", we need "/dev/ttys001"
             if not tty.startswith("/dev/"):
                 tty = "/dev/" + tty
             return tty
     except Exception:
         pass
 
-    # Fallback: try current process stdin/stdout
     try:
         return os.ttyname(sys.stdin.fileno())
     except (OSError, AttributeError):
@@ -49,8 +46,134 @@ def get_tty():
     return None
 
 
+def detect_cli(data):
+    """Detect which CLI invoked this hook based on stdin JSON fields.
+
+    Codex CLI provides 'transcript_path' and 'model' fields that Claude Code
+    does not. Claude Code has events (PermissionRequest, SessionEnd, etc.)
+    that Codex lacks.
+    """
+    # 1. Exclusive event names take priority over field heuristics.
+    #    This prevents misclassification when payloads contain unexpected fields
+    #    (e.g., a Claude PermissionRequest with a "model" field).
+    event = data.get("hook_event_name")
+    if event in ("TaskStarted", "TaskComplete", "TurnAborted"):
+        return "codex"
+    if event in (
+        "PermissionRequest", "SessionEnd", "SubagentStop", "PreCompact", "Notification"
+    ):
+        return "claude"
+    # 2. For shared events, use field heuristics (Codex sends transcript_path/model).
+    if "transcript_path" in data or "model" in data:
+        return "codex"
+    # 3. Shared events without Codex-specific fields — default to claude (backward compatible)
+    return "claude"
+
+
+def map_status(event, data, cli_type):
+    """Map hook event to CodeIsland status string."""
+    if event == "UserPromptSubmit":
+        return "processing"
+
+    elif event == "PreToolUse":
+        return "running_tool"
+
+    elif event == "PostToolUse":
+        return "processing"
+
+    elif event == "PermissionRequest":
+        # Claude Code only
+        return "waiting_for_approval"
+
+    elif event == "Notification":
+        # Claude Code only
+        notification_type = data.get("notification_type")
+        if notification_type == "permission_prompt":
+            return None  # Skip — PermissionRequest hook handles this
+        elif notification_type == "idle_prompt":
+            return "waiting_for_input"
+        else:
+            return "notification"
+
+    elif event == "Stop":
+        return "waiting_for_input"
+
+    elif event == "SubagentStop":
+        # Claude Code only
+        return "waiting_for_input"
+
+    elif event == "SessionStart":
+        return "waiting_for_input"
+
+    elif event == "SessionEnd":
+        # Claude Code only
+        return "ended"
+
+    elif event == "PreCompact":
+        # Claude Code only
+        return "compacting"
+
+    elif event == "TaskStarted":
+        # Codex only
+        return "processing"
+
+    elif event == "TaskComplete":
+        # Codex only
+        return "waiting_for_input"
+
+    elif event == "TurnAborted":
+        # Codex only
+        return "waiting_for_input"
+
+    return "unknown"
+
+
+def normalize_event(data, cli_type):
+    """Normalize CLI-specific stdin JSON into unified HookEvent format."""
+    event = data.get("hook_event_name", "")
+    pid = os.getppid()
+    tty = get_tty()
+
+    state = {
+        "session_id": data.get("session_id", "unknown"),
+        "cwd": data.get("cwd", ""),
+        "event": event,
+        "pid": pid,
+        "tty": tty,
+        "cli_type": cli_type,
+    }
+
+    # Tool-related fields (field names are the same across both CLIs)
+    if event in ("PreToolUse", "PostToolUse", "PermissionRequest"):
+        state["tool"] = data.get("tool_name")
+        state["tool_input"] = data.get("tool_input", {})
+        tool_use_id = data.get("tool_use_id")
+        if tool_use_id:
+            state["tool_use_id"] = tool_use_id
+
+    # Codex-specific fields (pass through for Swift-side use)
+    if cli_type == "codex":
+        if "transcript_path" in data:
+            state["transcript_path"] = data["transcript_path"]
+        if "model" in data:
+            state["model"] = data["model"]
+
+    # Claude Code notification fields
+    if event == "Notification":
+        state["notification_type"] = data.get("notification_type")
+        state["message"] = data.get("message")
+
+    # Map status
+    status = map_status(event, data, cli_type)
+    if status is None:
+        return None  # Signal to skip this event
+    state["status"] = status
+
+    return state
+
+
 def send_event(state):
-    """Send event to app, return response if any"""
+    """Send event to app via Unix socket, return response if any."""
     try:
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         sock.settimeout(TIMEOUT_SECONDS)
@@ -71,129 +194,59 @@ def send_event(state):
         return None
 
 
+def handle_claude_permission(state, response):
+    """Handle Claude Code PermissionRequest response — output JSON to stdout."""
+    if response:
+        decision = response.get("decision", "ask")
+        reason = response.get("reason", "")
+
+        if decision == "allow":
+            output = {
+                "hookSpecificOutput": {
+                    "hookEventName": "PermissionRequest",
+                    "decision": {"behavior": "allow"},
+                }
+            }
+            print(json.dumps(output))
+            sys.exit(0)
+
+        elif decision == "deny":
+            output = {
+                "hookSpecificOutput": {
+                    "hookEventName": "PermissionRequest",
+                    "decision": {
+                        "behavior": "deny",
+                        "message": reason or "Denied by user via CodeIsland",
+                    },
+                }
+            }
+            print(json.dumps(output))
+            sys.exit(0)
+
+    # No response or "ask" — let Claude Code show its normal UI
+    sys.exit(0)
+
+
 def main():
     try:
         data = json.load(sys.stdin)
     except json.JSONDecodeError:
         sys.exit(1)
 
-    session_id = data.get("session_id", "unknown")
-    event = data.get("hook_event_name", "")
-    cwd = data.get("cwd", "")
-    tool_input = data.get("tool_input", {})
+    cli_type = detect_cli(data)
+    state = normalize_event(data, cli_type)
 
-    # Get process info
-    claude_pid = os.getppid()
-    tty = get_tty()
-
-    # Build state object
-    state = {
-        "session_id": session_id,
-        "cwd": cwd,
-        "event": event,
-        "pid": claude_pid,
-        "tty": tty,
-    }
-
-    # Map events to status
-    if event == "UserPromptSubmit":
-        # User just sent a message - Claude is now processing
-        state["status"] = "processing"
-
-    elif event == "PreToolUse":
-        state["status"] = "running_tool"
-        state["tool"] = data.get("tool_name")
-        state["tool_input"] = tool_input
-        # Send tool_use_id to Swift for caching
-        tool_use_id_from_event = data.get("tool_use_id")
-        if tool_use_id_from_event:
-            state["tool_use_id"] = tool_use_id_from_event
-
-    elif event == "PostToolUse":
-        state["status"] = "processing"
-        state["tool"] = data.get("tool_name")
-        state["tool_input"] = tool_input
-        # Send tool_use_id so Swift can cancel the specific pending permission
-        tool_use_id_from_event = data.get("tool_use_id")
-        if tool_use_id_from_event:
-            state["tool_use_id"] = tool_use_id_from_event
-
-    elif event == "PermissionRequest":
-        # This is where we can control the permission
-        state["status"] = "waiting_for_approval"
-        state["tool"] = data.get("tool_name")
-        state["tool_input"] = tool_input
-        # tool_use_id lookup handled by Swift-side cache from PreToolUse
-
-        # Send to app and wait for decision
-        response = send_event(state)
-
-        if response:
-            decision = response.get("decision", "ask")
-            reason = response.get("reason", "")
-
-            if decision == "allow":
-                # Output JSON to approve
-                output = {
-                    "hookSpecificOutput": {
-                        "hookEventName": "PermissionRequest",
-                        "decision": {"behavior": "allow"},
-                    }
-                }
-                print(json.dumps(output))
-                sys.exit(0)
-
-            elif decision == "deny":
-                # Output JSON to deny
-                output = {
-                    "hookSpecificOutput": {
-                        "hookEventName": "PermissionRequest",
-                        "decision": {
-                            "behavior": "deny",
-                            "message": reason or "Denied by user via CodeIsland",
-                        },
-                    }
-                }
-                print(json.dumps(output))
-                sys.exit(0)
-
-        # No response or "ask" - let Claude Code show its normal UI
+    # None means skip this event (e.g., Notification/permission_prompt)
+    if state is None:
         sys.exit(0)
 
-    elif event == "Notification":
-        notification_type = data.get("notification_type")
-        # Skip permission_prompt - PermissionRequest hook handles this with better info
-        if notification_type == "permission_prompt":
-            sys.exit(0)
-        elif notification_type == "idle_prompt":
-            state["status"] = "waiting_for_input"
-        else:
-            state["status"] = "notification"
-        state["notification_type"] = notification_type
-        state["message"] = data.get("message")
+    # Claude Code PermissionRequest — bidirectional socket flow
+    if cli_type == "claude" and state.get("status") == "waiting_for_approval":
+        response = send_event(state)
+        handle_claude_permission(state, response)
+        return
 
-    elif event == "Stop":
-        state["status"] = "waiting_for_input"
-
-    elif event == "SubagentStop":
-        # SubagentStop fires when a subagent completes - usually means back to waiting
-        state["status"] = "waiting_for_input"
-
-    elif event == "SessionStart":
-        # New session starts waiting for user input
-        state["status"] = "waiting_for_input"
-
-    elif event == "SessionEnd":
-        state["status"] = "ended"
-
-    elif event == "PreCompact":
-        # Context is being compacted (manual or auto)
-        state["status"] = "compacting"
-
-    else:
-        state["status"] = "unknown"
-
-    # Send to socket (fire and forget for non-permission events)
+    # All other events — fire and forget
     send_event(state)
 
 

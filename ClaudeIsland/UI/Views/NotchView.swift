@@ -40,9 +40,9 @@ struct NotchView: View {
         sessionMonitor.instances.contains { $0.phase == .processing || $0.phase == .compacting }
     }
 
-    /// Whether any Claude session has a pending permission request
+    /// Whether any Claude session has a pending permission request (excludes Codex sessions)
     private var hasPendingPermission: Bool {
-        sessionMonitor.instances.contains { $0.phase.isWaitingForApproval }
+        sessionMonitor.instances.contains { $0.cliType != .codex && $0.phase.isWaitingForApproval }
     }
 
     /// Whether any Claude session is waiting for user input (done/ready state) within the display window
@@ -106,12 +106,16 @@ struct NotchView: View {
     private var activityTextParts: (project: String, status: String)? {
         guard let session = highestPrioritySession else { return nil }
 
-        let project = session.projectName
+        let project = session.cliType == .codex ? "Codex \u{00B7} \(session.projectName)" : session.projectName
         switch session.phase {
         case .processing:
             let status = session.lastToolName ?? L10n.working
             return (project, status)
         case .waitingForApproval:
+            if session.cliType == .codex {
+                // Codex sessions should not show approval status
+                return (project, L10n.working)
+            }
             let status = session.pendingToolName.map { L10n.approveWhat($0) } ?? L10n.needsApproval
             return (project, status)
         case .waitingForInput:
@@ -237,7 +241,7 @@ struct NotchView: View {
                             autoCollapseTimer = nil
                         } else if autoCollapseOnMouseLeave && viewModel.status == .opened {
                             // Mouse left: start 1.5s countdown unless waiting for approval
-                            let hasApprovalPending = sessionMonitor.instances.contains { $0.phase.isWaitingForApproval }
+                            let hasApprovalPending = sessionMonitor.instances.contains { $0.cliType != .codex && $0.phase.isWaitingForApproval }
                             if !hasApprovalPending {
                                 let workItem = DispatchWorkItem { [self] in
                                     if !isHovering && viewModel.status == .opened {
@@ -921,9 +925,10 @@ struct CollapsedNotchContent: View {
     private var carouselProjectDuration: some View {
         if let session = mostActiveSession {
             let duration = durationString ?? ""
+            let name = session.cliType == .codex ? "Codex \u{00B7} \(session.projectName)" : session.projectName
             let display = duration.isEmpty
-                ? session.projectName
-                : "\(session.projectName) \u{00B7} \(duration)"
+                ? name
+                : "\(name) \u{00B7} \(duration)"
             Text(display)
                 .font(.system(size: 13, weight: .medium, design: .monospaced))
                 .foregroundStyle(statusGradient)

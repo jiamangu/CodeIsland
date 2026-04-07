@@ -8,6 +8,12 @@
 
 import Foundation
 
+/// CLI tool type that created the session
+enum CLIType: String, Codable, Equatable, Sendable {
+    case claudeCode = "claude"
+    case codex = "codex"
+}
+
 /// Complete state for a single Claude session
 /// This is the single source of truth - all state reads and writes go through SessionStore
 struct SessionState: Equatable, Identifiable, Sendable {
@@ -24,6 +30,8 @@ struct SessionState: Equatable, Identifiable, Sendable {
     var isInTmux: Bool
     /// Detected terminal app name (e.g., "Ghostty", "Warp", "iTerm2", "cmux", "Terminal")
     var terminalApp: String?
+    /// Which CLI tool created this session
+    var cliType: CLIType
 
     // MARK: - State Machine
 
@@ -74,6 +82,7 @@ struct SessionState: Equatable, Identifiable, Sendable {
         tty: String? = nil,
         isInTmux: Bool = false,
         terminalApp: String? = nil,
+        cliType: CLIType = .claudeCode,
         phase: SessionPhase = .idle,
         chatItems: [ChatHistoryItem] = [],
         toolTracker: ToolTracker = ToolTracker(),
@@ -93,6 +102,7 @@ struct SessionState: Equatable, Identifiable, Sendable {
         self.tty = tty
         self.isInTmux = isInTmux
         self.terminalApp = terminalApp
+        self.cliType = cliType
         self.phase = phase
         self.chatItems = chatItems
         self.toolTracker = toolTracker

@@ -12,7 +12,7 @@ import os.log
 /// Logger for hook socket server
 private let logger = Logger(subsystem: "com.codeisland", category: "Hooks")
 
-/// Event received from Claude Code hooks
+/// Event received from CLI hooks (Claude Code or Codex)
 struct HookEvent: Codable, Sendable {
     let sessionId: String
     let cwd: String
@@ -25,6 +25,12 @@ struct HookEvent: Codable, Sendable {
     let toolUseId: String?
     let notificationType: String?
     let message: String?
+    /// Which CLI sent this event: "claude" or "codex"
+    let cliType: String?
+    /// Codex-specific: path to transcript file
+    let transcriptPath: String?
+    /// Codex-specific: model name
+    let model: String?
 
     enum CodingKeys: String, CodingKey {
         case sessionId = "session_id"
@@ -33,10 +39,13 @@ struct HookEvent: Codable, Sendable {
         case toolUseId = "tool_use_id"
         case notificationType = "notification_type"
         case message
+        case cliType = "cli_type"
+        case transcriptPath = "transcript_path"
+        case model
     }
 
     /// Create a copy with updated toolUseId
-    init(sessionId: String, cwd: String, event: String, status: String, pid: Int?, tty: String?, tool: String?, toolInput: [String: AnyCodable]?, toolUseId: String?, notificationType: String?, message: String?) {
+    init(sessionId: String, cwd: String, event: String, status: String, pid: Int?, tty: String?, tool: String?, toolInput: [String: AnyCodable]?, toolUseId: String?, notificationType: String?, message: String?, cliType: String? = nil, transcriptPath: String? = nil, model: String? = nil) {
         self.sessionId = sessionId
         self.cwd = cwd
         self.event = event
@@ -48,6 +57,9 @@ struct HookEvent: Codable, Sendable {
         self.toolUseId = toolUseId
         self.notificationType = notificationType
         self.message = message
+        self.cliType = cliType
+        self.transcriptPath = transcriptPath
+        self.model = model
     }
 
     var sessionPhase: SessionPhase {
@@ -447,7 +459,10 @@ class HookSocketServer {
                 toolInput: event.toolInput,
                 toolUseId: toolUseId,  // Use resolved toolUseId
                 notificationType: event.notificationType,
-                message: event.message
+                message: event.message,
+                cliType: event.cliType,
+                transcriptPath: event.transcriptPath,
+                model: event.model
             )
 
             let pending = PendingPermission(

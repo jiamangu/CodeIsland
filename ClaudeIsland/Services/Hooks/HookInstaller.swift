@@ -9,7 +9,7 @@ import Foundation
 
 struct HookInstaller {
 
-    /// Install hook script and update settings.json on app launch
+    /// Install hook script and update settings for all supported CLIs on app launch
     static func installIfNeeded() {
         let claudeDir = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".claude")
@@ -31,7 +31,11 @@ struct HookInstaller {
             )
         }
 
+        // Claude Code hooks via settings.json
         updateSettings(at: settings)
+
+        // Codex CLI hooks via hooks.json (only if ~/.codex/ exists)
+        installCodexHooksIfNeeded(scriptPath: pythonScript)
     }
 
     private static func updateSettings(at settingsURL: URL) {
@@ -127,6 +131,153 @@ struct HookInstaller {
         return false
     }
 
+    // MARK: - Codex CLI Hooks
+
+    /// Install hooks for Codex CLI if ~/.codex/ directory exists
+    private static func installCodexHooksIfNeeded(scriptPath: URL) {
+        let codexDir = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".codex")
+
+        // Only install if user has Codex CLI configured
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: codexDir.path, isDirectory: &isDir),
+              isDir.boolValue else {
+            return
+        }
+
+        let hooksFile = codexDir.appendingPathComponent("hooks.json")
+        let python = detectPython()
+        let command = "\(python) ~/.claude/hooks/codeisland-state.py"
+
+        // Codex hooks.json format: { "hooks": { "EventName": [{ "matcher": "", "hooks": [{ "type": "command", "command": "..." }] }] } }
+        var root: [String: Any] = [:]
+        if let data = try? Data(contentsOf: hooksFile),
+           let existing = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            root = existing
+        }
+
+        var hooks = root["hooks"] as? [String: Any] ?? [:]
+        let hookEntry: [String: Any] = ["type": "command", "command": command]
+
+        let codexEvents = [
+            "SessionStart", "UserPromptSubmit", "PreToolUse",
+            "PostToolUse", "Stop", "TaskStarted", "TaskComplete", "TurnAborted"
+        ]
+
+        for event in codexEvents {
+            if var matchers = hooks[event] as? [[String: Any]] {
+                let hasOurHook = matchers.contains { matcher in
+                    if let matcherHooks = matcher["hooks"] as? [[String: Any]] {
+                        return matcherHooks.contains { h in
+                            let cmd = h["command"] as? String ?? ""
+                            return cmd.contains("codeisland-state.py")
+                        }
+                    }
+                    return false
+                }
+                if !hasOurHook {
+                    matchers.append(["matcher": "", "hooks": [hookEntry]])
+                    hooks[event] = matchers
+                }
+            } else {
+                hooks[event] = [["matcher": "", "hooks": [hookEntry]]]
+            }
+        }
+
+        root["hooks"] = hooks
+
+        if let data = try? JSONSerialization.data(
+            withJSONObject: root,
+            options: [.prettyPrinted, .sortedKeys]
+        ) {
+            try? data.write(to: hooksFile)
+        }
+    }
+
+    /// Check if Codex hooks are installed
+    static func isCodexInstalled() -> Bool {
+        let hooksFile = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".codex")
+            .appendingPathComponent("hooks.json")
+
+        guard let data = try? Data(contentsOf: hooksFile),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let hooks = root["hooks"] as? [String: Any] else {
+            return false
+        }
+
+        for (_, value) in hooks {
+            if let matchers = value as? [[String: Any]] {
+                for matcher in matchers {
+                    if let matcherHooks = matcher["hooks"] as? [[String: Any]] {
+                        for hook in matcherHooks {
+                            if let cmd = hook["command"] as? String,
+                               cmd.contains("codeisland-state.py") {
+                                return true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return false
+    }
+
+    /// Uninstall Codex hooks from hooks.json
+    static func uninstallCodex() {
+        let hooksFile = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".codex")
+            .appendingPathComponent("hooks.json")
+
+        guard let data = try? Data(contentsOf: hooksFile),
+              var root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              var hooks = root["hooks"] as? [String: Any] else {
+            return
+        }
+
+        for (event, value) in hooks {
+            if var matchers = value as? [[String: Any]] {
+                matchers = matchers.compactMap { matcher -> [String: Any]? in
+                    guard var matcherHooks = matcher["hooks"] as? [[String: Any]] else {
+                        return matcher
+                    }
+                    matcherHooks.removeAll { h in
+                        let cmd = h["command"] as? String ?? ""
+                        return cmd.contains("codeisland-state.py")
+                    }
+                    if matcherHooks.isEmpty {
+                        return nil
+                    }
+                    var updated = matcher
+                    updated["hooks"] = matcherHooks
+                    return updated
+                }
+                if matchers.isEmpty {
+                    hooks.removeValue(forKey: event)
+                } else {
+                    hooks[event] = matchers
+                }
+            }
+        }
+
+        if hooks.isEmpty {
+            root.removeValue(forKey: "hooks")
+        } else {
+            root["hooks"] = hooks
+        }
+
+        if root.isEmpty {
+            try? FileManager.default.removeItem(at: hooksFile)
+        } else if let data = try? JSONSerialization.data(
+            withJSONObject: root,
+            options: [.prettyPrinted, .sortedKeys]
+        ) {
+            try? data.write(to: hooksFile)
+        }
+    }
+
+    // MARK: - Claude Code Uninstall
+
     /// Uninstall hooks from settings.json and remove script
     static func uninstall() {
         let claudeDir = FileManager.default.homeDirectoryForCurrentUser
@@ -137,6 +288,9 @@ struct HookInstaller {
 
         try? FileManager.default.removeItem(at: pythonScript)
 
+        // Also clean up Codex hooks
+        uninstallCodex()
+
         guard let data = try? Data(contentsOf: settings),
               var json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               var hooks = json["hooks"] as? [String: Any] else {
@@ -145,14 +299,20 @@ struct HookInstaller {
 
         for (event, value) in hooks {
             if var entries = value as? [[String: Any]] {
-                entries.removeAll { entry in
-                    if let entryHooks = entry["hooks"] as? [[String: Any]] {
-                        return entryHooks.contains { hook in
-                            let cmd = hook["command"] as? String ?? ""
-                            return cmd.contains("codeisland-state.py")
-                        }
+                entries = entries.compactMap { entry -> [String: Any]? in
+                    guard var entryHooks = entry["hooks"] as? [[String: Any]] else {
+                        return entry
                     }
-                    return false
+                    entryHooks.removeAll { hook in
+                        let cmd = hook["command"] as? String ?? ""
+                        return cmd.contains("codeisland-state.py")
+                    }
+                    if entryHooks.isEmpty {
+                        return nil
+                    }
+                    var updated = entry
+                    updated["hooks"] = entryHooks
+                    return updated
                 }
 
                 if entries.isEmpty {
